@@ -8,6 +8,7 @@ import math
 from numbers import Real
 
 from .constants import BCS_CLASS_SCORES, NUM_CLASSES, SPLITS
+from .roi import VALID_EXCLUSION_REASONS_V2
 from .source_plan import LocalSourceProvenance, SourceExclusion, SourcePlan, SourceRecord
 
 SPLIT_OVERSHOOT_WEIGHT = 2
@@ -75,6 +76,7 @@ class CategorySplitAssignment:
     sha256: str
     provenance: tuple[LocalSourceProvenance, ...]
     relative_path_stem: str
+    roi_bbox: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "provenance", tuple(self.provenance))
@@ -173,7 +175,7 @@ def _validate_input(source: SourcePlan) -> tuple[SourceRecord, ...]:
             raise CategorySplitInputError("identical digest appears across BCS categories")
         by_digest[record.sha256] = record.bcs_category
     exclusions = tuple(source.exclusions)
-    if any(not isinstance(item, SourceExclusion) or item.reason != "cross_category_identical_digest" for item in exclusions):
+    if any(not isinstance(item, SourceExclusion) or item.reason not in VALID_EXCLUSION_REASONS_V2 for item in exclusions):
         raise CategorySplitInputError("source exclusions are invalid")
     if len({item.record_id for item in exclusions}) != len(exclusions) or {item.record_id for item in exclusions} & {item.record_id for item in records}:
         raise CategorySplitInputError("source candidates and exclusions overlap")
@@ -220,6 +222,7 @@ def _assignment(record: SourceRecord, split: str) -> CategorySplitAssignment:
         record.sha256,
         record.provenance,
         f"{split}/{record.bcs_category}/{record.record_id}",
+        record.roi_bbox,
     )
 
 

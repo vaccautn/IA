@@ -7,6 +7,7 @@ detect(image_bytes) -> list[Detection] interface.
 from __future__ import annotations
 
 import io
+import threading
 import time
 from pathlib import Path
 from typing import List, Optional
@@ -33,6 +34,7 @@ class VACCADetector:
         self._model_path = Path(model_path or DEFAULT_MODEL)
         self._conf = conf
         self._model = YOLO(str(self._model_path))
+        self._lock = threading.Lock()
 
     @property
     def model_path(self) -> str:
@@ -60,7 +62,8 @@ class VACCADetector:
             image = image.convert("RGB")
 
         t0 = time.perf_counter()
-        results = self._model(image, conf=self._conf, verbose=False)
+        with self._lock:
+            results = self._model(image, conf=self._conf, verbose=False)
         t1 = time.perf_counter()
         inference_ms = (t1 - t0) * 1000.0
 

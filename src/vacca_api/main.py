@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from io import BytesIO
 import logging
 from pathlib import Path
 from time import perf_counter
@@ -20,6 +21,7 @@ from typing import AsyncIterator, NoReturn
 
 from fastapi import FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.responses import HTMLResponse, JSONResponse
+from PIL import Image, ImageOps
 
 from vacca_video.service import VideoResources
 from vacca_video.webapp import configure_video
@@ -240,6 +242,26 @@ def _execute_detect(image_bytes, detector, metrics, request_started):
     return detections, img_w, img_h, elapsed_ms
 
 
+def _exif_aligned_bytes(image_bytes: bytes) -> bytes:
+    """Return bytes oriented to match ImageOps.exif_transpose for YOLO detection parity."""
+    try:
+        with Image.open(BytesIO(image_bytes)) as img:
+            orientation = img.getexif().get(274, 1)
+            if orientation in (None, 1):
+                return image_bytes
+            transposed = ImageOps.exif_transpose(img)
+            try:
+                with transposed.convert("RGB") as rgb:
+                    buffer = BytesIO()
+                    rgb.save(buffer, format="PNG")
+                    return buffer.getvalue()
+            finally:
+                if transposed is not img:
+                    transposed.close()
+    except Exception:
+        return image_bytes
+
+
 # --- BCS ---
 @app.post(
     "/bcs",
@@ -247,6 +269,10 @@ def _execute_detect(image_bytes, detector, metrics, request_started):
     responses={
         400: _ERROR_RESPONSE,
         413: _ERROR_RESPONSE,
+        422: {
+            **_ERROR_RESPONSE,
+            "description": "No bovine detected for ROI BCS inference",
+        },
         500: _ERROR_RESPONSE,
         503: {
             **_ERROR_RESPONSE,
@@ -268,7 +294,14 @@ async def bcs(file: UploadFile = File(...)) -> BCSResponse:
     return await evaluate_bcs(image_bytes, request_started=request_started, counted=True)
 
 
-async def evaluate_bcs(image_bytes: bytes, *, internal=False, request_started=None, counted=False):
+async def evaluate_bcs(
+    image_bytes: bytes,
+    *,
+    internal=False,
+    request_started=None,
+    counted=False,
+    roi_bbox=None,
+):
     """Shared parent-runtime application operation for HTTP and video callers."""
     request_started = perf_counter() if request_started is None else request_started
     metrics = app.state.metrics
@@ -280,10 +313,14 @@ async def evaluate_bcs(image_bytes: bytes, *, internal=False, request_started=No
     except InferenceCapacityBusyError:
         metrics.busy("bcs", (perf_counter() - request_started) * 1000)
         raise HTTPException(status_code=503, detail=INFERENCE_CAPACITY_BUSY_DETAIL) from None
-    return await run_owned(gate, lambda: _execute_bcs(image_bytes, metrics, request_started, internal))
+    return await run_owned(
+        gate,
+        lambda: _execute_bcs(image_bytes, metrics, request_started, internal, roi_bbox),
+    )
 
 
-def _execute_bcs(image_bytes, metrics, request_started, internal):
+def _execute_bcs(image_bytes, metrics, request_started, internal, roi_bbox=None):
+    cow_detected_value = None
     try:
         try:
             runtime = get_bcs_runtime()
@@ -293,11 +330,37 @@ def _execute_bcs(image_bytes, metrics, request_started, internal):
             logger.error("BCS runtime unavailable: %s", type(exc).__name__)
             raise HTTPException(status_code=503, detail="BCS capability is unavailable") from None
 
+        preprocessing = getattr(service, "input_preprocessing", None)
+        use_roi = preprocessing is not None and getattr(preprocessing, "mode", None) == "roi_bbox"
+
         started = perf_counter()
         try:
-            result = service.infer(image_bytes)
+            if use_roi:
+                if roi_bbox is None:
+                    detector = get_detector()
+                    detections, _, _, _ = detector.detect(_exif_aligned_bytes(image_bytes))
+                    cow_detections = [d for d in detections if d.class_name == "cow"]
+                    if not cow_detections:
+                        if internal:
+                            metrics.server_runtime_failure("bcs", (perf_counter() - request_started) * 1000)
+                        else:
+                            metrics.client_rejection("bcs", (perf_counter() - request_started) * 1000)
+                        raise HTTPException(
+                            status_code=422,
+                            detail="No bovine detected for ROI BCS inference",
+                        )
+                    top = cow_detections[0]
+                    resolved_bbox = (top.x1, top.y1, top.x2, top.y2)
+                else:
+                    resolved_bbox = roi_bbox
+                result = service.infer(image_bytes, roi_bbox=resolved_bbox)
+                cow_detected_value = True
+            else:
+                result = service.infer(image_bytes)
             if type(result.bcs_category) is not int or not 1 <= result.bcs_category <= 5:
                 raise ValueError("BCS service returned an invalid category")
+        except HTTPException:
+            raise
         except Exception as exc:
             if _is_bcs_input_error(exc):
                 if internal:
@@ -331,7 +394,7 @@ def _execute_bcs(image_bytes, metrics, request_started, internal):
     return response_type(
         status="ok",
         message=message,
-        cow_detected=None,
+        cow_detected=cow_detected_value,
         bcs_category=result.bcs_category,
         model_status=model_status,
         package_id=package_id,

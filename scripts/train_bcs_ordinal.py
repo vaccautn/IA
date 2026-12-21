@@ -54,6 +54,7 @@ from vacca_bcs.constants import (  # noqa: E402
     BCS_CLASS_SCORES,
     BCS_DOMAIN_ID,
     CHECKPOINT_SCHEMA_VERSION,
+    CHECKPOINT_SCHEMA_VERSION_V2,
     CLASS_NAMES,
     MANIFEST_FILENAME,
     NUM_CLASSES,
@@ -65,7 +66,11 @@ from vacca_bcs.constants import (  # noqa: E402
     SPLITS,
 )
 from vacca_bcs.dataset import BCSFolderDataset  # noqa: E402
-from vacca_bcs.category_snapshot import load_category_snapshot_manifest  # noqa: E402
+from vacca_bcs.category_snapshot import (  # noqa: E402
+    SNAPSHOT_SCHEMA_VERSION,
+    SNAPSHOT_SCHEMA_VERSION_V2,
+    load_category_snapshot_manifest,
+)
 from vacca_bcs.checkpoint_io import (  # noqa: E402
     CheckpointByteError,
     CheckpointByteUnavailableError,
@@ -76,6 +81,7 @@ from vacca_bcs.checkpoint_io import (  # noqa: E402
 from vacca_bcs.metrics import assert_metrics_match_confusion, derive_category_metrics  # noqa: E402
 from vacca_bcs.model import BCSOrdinalModel, coral_loss, predict  # noqa: E402
 from vacca_bcs.path_safety import SafePathError, safe_path  # noqa: E402
+from vacca_bcs.roi import INPUT_MODE_ROI_BBOX, ROIError, validate_input_preprocessing  # noqa: E402
 
 RESULTS_LINEAGE_FILENAME = "results_lineage.json"
 CHECKPOINT_SET_FILENAME = "checkpoint_set.json"
@@ -146,6 +152,7 @@ RESUMABLE_CHECKPOINT_FIELDS = {
     "selection_identity",
     "best_validation",
 }
+RESUMABLE_CHECKPOINT_FIELDS_V2 = RESUMABLE_CHECKPOINT_FIELDS | {"input_preprocessing"}
 
 
 def _resolve_path(
@@ -425,7 +432,7 @@ def _dataset_manifest_provenance(data_dir: Path) -> dict[str, Any]:
         if actual_hash != declared_hash:
             raise ValueError("BCS category snapshot file digest mismatch")
         live_entries.append({"destination": destination, "sha256": actual_hash})
-    return {
+    result = {
         "schema_version": manifest["manifest_schema_version"],
         "domain_id": manifest["domain_id"],
         "source_schema": manifest["source_schema"],
@@ -436,6 +443,12 @@ def _dataset_manifest_provenance(data_dir: Path) -> dict[str, Any]:
         "sha256": _sha256_text(_canonical_json(manifest)),
         "live_sha256": _sha256_text(_canonical_json(live_entries)),
     }
+    if manifest["manifest_schema_version"] == SNAPSHOT_SCHEMA_VERSION_V2:
+        preprocessing = validate_input_preprocessing(manifest.get("input_preprocessing"))
+        if preprocessing.mode != INPUT_MODE_ROI_BBOX:
+            raise ValueError("BCS category snapshot v2 requires roi_bbox preprocessing")
+        result["input_preprocessing"] = preprocessing.to_dict()
+    return result
 
 
 def _build_provenance(
@@ -481,8 +494,12 @@ def _checkpoint_lineage(provenance: dict[str, Any], run_id: str) -> dict[str, An
     manifest = provenance.get("dataset_manifest", {})
     coverage = manifest.get("observed_classes", [1, 2, 3, 4, 5])
     missing = manifest.get("missing_classes", [])
-    return {
-        "checkpoint_schema_version": CHECKPOINT_SCHEMA_VERSION,
+    snapshot_schema = manifest.get("schema_version", SNAPSHOT_SCHEMA_VERSION)
+    is_v2 = snapshot_schema == SNAPSHOT_SCHEMA_VERSION_V2
+    lineage: dict[str, Any] = {
+        "checkpoint_schema_version": (
+            CHECKPOINT_SCHEMA_VERSION_V2 if is_v2 else CHECKPOINT_SCHEMA_VERSION
+        ),
         "domain_id": BCS_DOMAIN_ID,
         "source_schema": manifest.get("source_schema", "bcs-local-category-source-v1"),
         "classes": list(CLASS_NAMES),
@@ -493,7 +510,7 @@ def _checkpoint_lineage(provenance: dict[str, Any], run_id: str) -> dict[str, An
         "score_step": SCORE_STEP,
         "num_classes": NUM_CLASSES,
         "num_thresholds": NUM_THRESHOLDS,
-        "snapshot_schema": manifest.get("schema_version", "bcs-category-snapshot-v1"),
+        "snapshot_schema": snapshot_schema,
         "snapshot_identity": manifest.get("split_identity", _DEFAULT_SNAPSHOT_ID),
         "dataset_manifest_digest": manifest.get("sha256", _DEFAULT_SNAPSHOT_ID),
         "run_id": run_id,
@@ -506,6 +523,12 @@ def _checkpoint_lineage(provenance: dict[str, Any], run_id: str) -> dict[str, An
             {"3.25": 1, "3.5": 2, "3.75": 3, "4.0": 4, "4.25": 5},
         ),
     }
+    if is_v2:
+        preprocessing = validate_input_preprocessing(manifest.get("input_preprocessing"))
+        if preprocessing.mode != INPUT_MODE_ROI_BBOX:
+            raise ValueError("BCS snapshot v2 lineage requires roi_bbox preprocessing")
+        lineage["input_preprocessing"] = preprocessing.to_dict()
+    return lineage
 
 
 def _results_lineage(provenance: dict[str, Any], run_id: str) -> dict[str, Any]:
@@ -538,7 +561,14 @@ def _valid_hex(value: object, length: int) -> bool:
 def _validate_checkpoint_lineage(
     checkpoint: dict[str, Any], *, path: Path, expected: dict[str, Any] | None = None
 ) -> None:
-    if checkpoint.get("checkpoint_schema_version") != CHECKPOINT_SCHEMA_VERSION:
+    schema_version = checkpoint.get("checkpoint_schema_version")
+    if schema_version == CHECKPOINT_SCHEMA_VERSION:
+        expected_snapshot_schema = SNAPSHOT_SCHEMA_VERSION
+        is_v2 = False
+    elif schema_version == CHECKPOINT_SCHEMA_VERSION_V2:
+        expected_snapshot_schema = SNAPSHOT_SCHEMA_VERSION_V2
+        is_v2 = True
+    else:
         raise ValueError(f"Checkpoint {path} has an unsupported category schema")
     if checkpoint.get("domain_id") != BCS_DOMAIN_ID:
         raise ValueError(f"Checkpoint {path} has an invalid category domain")
@@ -570,13 +600,22 @@ def _validate_checkpoint_lineage(
     ):
         raise ValueError(f"Checkpoint {path} scale is invalid")
     if (
-        checkpoint.get("snapshot_schema") != "bcs-category-snapshot-v1"
+        checkpoint.get("snapshot_schema") != expected_snapshot_schema
         or not _valid_hex(checkpoint.get("snapshot_identity"), 64)
         or not _valid_hex(checkpoint.get("dataset_manifest_digest"), 64)
         or not _valid_hex(checkpoint.get("config_sha256"), 64)
         or not _valid_hex(checkpoint.get("run_id"), 32)
     ):
         raise ValueError(f"Checkpoint {path} snapshot or run lineage is invalid")
+    if is_v2:
+        try:
+            preprocessing = validate_input_preprocessing(checkpoint.get("input_preprocessing"))
+        except ROIError:
+            raise ValueError(f"Checkpoint {path} input preprocessing is invalid") from None
+        if preprocessing.mode != INPUT_MODE_ROI_BBOX:
+            raise ValueError(f"Checkpoint {path} v2 requires roi_bbox preprocessing")
+    elif "input_preprocessing" in checkpoint:
+        raise ValueError(f"Checkpoint {path} v1 must not declare input_preprocessing")
     observed = checkpoint.get("observed_classes")
     missing = checkpoint.get("missing_classes")
     if (
@@ -1461,7 +1500,12 @@ def _load_resume_checkpoint(
         raise ValueError(f"Resume checkpoint could not be loaded safely: {path}: {error}") from None
     except SafePathError:
         raise ValueError(f"Resume checkpoint path is unsafe: {path}") from None
-    missing = sorted(RESUMABLE_CHECKPOINT_FIELDS.difference(checkpoint))
+    required_fields = (
+        RESUMABLE_CHECKPOINT_FIELDS_V2
+        if checkpoint.get("checkpoint_schema_version") == CHECKPOINT_SCHEMA_VERSION_V2
+        else RESUMABLE_CHECKPOINT_FIELDS
+    )
+    missing = sorted(required_fields.difference(checkpoint))
     if missing:
         hint = ""
         if "optimizer_state_dict" in missing:
@@ -1473,7 +1517,7 @@ def _load_resume_checkpoint(
             f"Checkpoint {path} is missing required fields:"
             f" {', '.join(missing)}.{hint}"
         )
-    if set(checkpoint).difference(RESUMABLE_CHECKPOINT_FIELDS):
+    if set(checkpoint).difference(required_fields):
         raise ValueError(f"Checkpoint {path} has unexpected fields")
     _validate_checkpoint_metadata(checkpoint, path=path, total_epochs=total_epochs)
     classes = list(checkpoint["classes"])
@@ -2215,8 +2259,13 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
         )
     except (CheckpointByteError, CheckpointByteUnavailableError) as error:
         raise ValueError(f"Last checkpoint could not be loaded safely: {error}") from None
+    required_last_fields = (
+        RESUMABLE_CHECKPOINT_FIELDS_V2
+        if last_loaded.payload.get("checkpoint_schema_version") == CHECKPOINT_SCHEMA_VERSION_V2
+        else RESUMABLE_CHECKPOINT_FIELDS
+    )
     missing_last_fields = sorted(
-        RESUMABLE_CHECKPOINT_FIELDS.difference(last_loaded.payload)
+        required_last_fields.difference(last_loaded.payload)
     )
     if missing_last_fields:
         raise ValueError(

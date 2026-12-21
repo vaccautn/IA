@@ -2,21 +2,37 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
 import os
 import re
 import stat
 import unicodedata
+import warnings
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 
-from vacca_vision.image_validation import SUPPORTED_EXTENSIONS
+from PIL import Image, ImageOps
+
+from vacca_vision.image_validation import ImageValidationConfig, SUPPORTED_EXTENSIONS, _validate_dimensions
 
 from .constants import BCS_CLASS_SCORES, NUM_CLASSES
 from .path_safety import SafePathError, safe_path
+from .roi import (
+    DEFAULT_ROI_MARGIN,
+    EXCLUSION_AMBIGUOUS_ROI,
+    EXCLUSION_CROSS_CATEGORY,
+    ROIAmbiguousError,
+    ROIError,
+    ROIParseError,
+    crop_roi_image,
+    parse_pascal_voc_roi,
+)
 
 LOCAL_SOURCE_SCHEMA = "bcs-local-category-source-v1"
 DEFAULT_MAX_IMAGE_BYTES = 10 * 1024 * 1024
+DEFAULT_MAX_XML_BYTES = 1 * 1024 * 1024
+_IMAGE_VALIDATION_CONFIG = ImageValidationConfig()
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _GS_YM_RE = re.compile(r"^(GS|YM)_([0-9]+)_([0-9]+)$")
 _SIDE_RE = re.compile(r"^(L|R)-i([0-9]+)$")
@@ -78,6 +94,7 @@ class LocalSourceRecord:
     sha256: str
     capture_group: str = ""
     member_id: str = ""
+    roi_bbox: tuple[int, int, int, int] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +127,8 @@ class LocalSourceMaterialized:
     payload: bytes
     sha256: str
     size_bytes: int
+    source_sha256: str | None = None
+    roi_bbox: tuple[int, int, int, int] | None = None
 
 
 def _relative(*parts: str) -> str:
@@ -193,6 +212,28 @@ def _capture_identity(name: str) -> tuple[str, str]:
     raise LocalSourceScanError(f"local source filename has no unambiguous capture identity: {name}")
 
 
+def _read_bounded_file(path: Path, relative: str, *, max_bytes: int, error=LocalSourceScanError) -> bytes:
+    before = _regular(path, relative, error)
+    try:
+        with path.open("rb") as stream:
+            opened = os.fstat(stream.fileno())
+            if (opened.st_dev, opened.st_ino) != (before.st_dev, before.st_ino):
+                raise error("local source file changed during access")
+            payload = stream.read(max_bytes + 1)
+            after = os.fstat(stream.fileno())
+    except LocalSourceError:
+        raise
+    except (OSError, ValueError):
+        raise error("local source file cannot be read") from None
+    if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
+        raise error("local source file changed during access")
+    if not payload:
+        raise error(f"local source file is empty: {relative}")
+    if len(payload) > max_bytes:
+        raise error(f"local source file exceeds maximum size: {relative}")
+    return payload
+
+
 def scan_local_source(
     root: str | Path,
     mapping: LocalSourceMapping | Mapping[str, int] = LOCAL_BCS_MAPPING,
@@ -200,10 +241,12 @@ def scan_local_source(
     approved_roots: tuple[Path, ...],
     digest_fn: Callable[[Path], str] = _sha256_file,
     record_id_fn: Callable[[str], str] = _record_id,
+    parse_roi_xml: bool = False,
 ) -> LocalSourceScan:
     """Scan mapped folders and derive fail-closed capture groups from filenames."""
     source_root, source_mapping = _root_path(root, approved_roots=approved_roots), _mapping(mapping)
     labels, paths, images, sidecars = source_mapping.by_label, {}, [], []
+    sidecar_paths: dict[str, tuple[Path, str]] = {}
     try:
         class_entries = tuple(os.scandir(source_root))
     except OSError:
@@ -231,7 +274,9 @@ def scan_local_source(
                 capture_group, member_id = _capture_identity(entry.name)
                 images.append((class_entry.name, path, capture_group, member_id))
             elif extension == ".xml":
-                sidecars.append((f"{class_entry.name.casefold()}\0{stem}", relative))
+                stem_key = f"{class_entry.name.casefold()}\0{stem}"
+                sidecars.append((stem_key, relative))
+                sidecar_paths[stem_key] = (path, relative)
             else:
                 raise LocalSourceScanError(f"unsupported local source file: {relative}")
     image_stems = {f"{label.casefold()}\0{Path(path.name).stem.casefold()}" for label, path, _, _ in images}
@@ -240,6 +285,7 @@ def scan_local_source(
             raise LocalSourceScanError(f"unpaired XML metadata: {relative}")
 
     records, ids, digests, members = [], set(), {}, set()
+    exclusions_list: list[LocalSourceExclusion] = []
     for label, path, capture_group, member_id in sorted(images, key=lambda item: _relative(item[0], item[1].name)):
         relative = _relative(label, path.name)
         member_key = member_id.casefold()
@@ -254,32 +300,62 @@ def scan_local_source(
             raise LocalSourceScanError("local source digest failed") from None
         if type(digest) is not str or not _DIGEST_RE.fullmatch(digest):
             raise LocalSourceScanError("local source digest is invalid")
-        digests.setdefault(digest, []).append((relative, label, labels[label]))
         identifier = record_id_fn(relative)
         if type(identifier) is not str or not _DIGEST_RE.fullmatch(identifier):
             raise LocalSourceScanError("local source record ID is invalid")
         if identifier in ids:
             raise LocalSourceCollisionError("local source record ID collision")
         ids.add(identifier)
-        records.append(LocalSourceRecord(identifier, label, labels[label], relative, digest, capture_group, member_id))
+        roi_bbox: tuple[int, int, int, int] | None = None
+        if parse_roi_xml:
+            stem_key = f"{label.casefold()}\0{Path(path.name).stem.casefold()}"
+            sidecar_entry = sidecar_paths.get(stem_key)
+            if sidecar_entry is None:
+                raise LocalSourceScanError(f"missing paired XML metadata: {relative}")
+            xml_path, xml_relative = sidecar_entry
+            xml_bytes = _read_bounded_file(xml_path, xml_relative, max_bytes=DEFAULT_MAX_XML_BYTES)
+            try:
+                parsed_box = parse_pascal_voc_roi(xml_bytes, expected_label=label)
+            except ROIAmbiguousError:
+                exclusions_list.append(
+                    LocalSourceExclusion(
+                        identifier,
+                        relative,
+                        label,
+                        labels[label],
+                        digest,
+                        EXCLUSION_AMBIGUOUS_ROI,
+                    )
+                )
+                continue
+            except ROIParseError as error:
+                raise LocalSourceScanError(f"invalid XML metadata for {xml_relative}: {error}") from None
+            roi_bbox = parsed_box.to_tuple()
+        digests.setdefault(digest, []).append((relative, label, labels[label]))
+        records.append(LocalSourceRecord(identifier, label, labels[label], relative, digest, capture_group, member_id, roi_bbox))
     records.sort(key=lambda item: item.relative_path)
     conflicting_digests = {
         digest
         for digest, values in digests.items()
         if len({category for _, _, category in values}) > 1
     }
-    exclusions = tuple(
+    exclusions_list.extend(
         LocalSourceExclusion(
             record.record_id,
             record.relative_path,
             record.source_label,
             record.bcs_category,
             record.sha256,
-            "cross_category_identical_digest",
+            EXCLUSION_CROSS_CATEGORY,
         )
         for record in records
         if record.sha256 in conflicting_digests
     )
+    if parse_roi_xml:
+        exclusions_list.sort(
+            key=lambda item: (item.sha256, item.source_label, item.relative_path, item.record_id)
+        )
+    exclusions = tuple(exclusions_list)
     records = [record for record in records if record.sha256 not in conflicting_digests]
     counts = [0] * NUM_CLASSES
     for record in records:
@@ -360,3 +436,81 @@ class LocalSourceMaterializer:
         if record is None:
             raise LocalSourceMaterializationError("local source record is not in scan")
         return materialize_local_record(self._scan, record, max_bytes=self._max_bytes)
+
+
+class LocalSourceROIMaterializer:
+    """Crop scanned local records to their parsed XML ROI bbox and encode deterministic JPEG."""
+
+    def __init__(
+        self,
+        scan: LocalSourceScan,
+        *,
+        margin: float = DEFAULT_ROI_MARGIN,
+        max_bytes: int = DEFAULT_MAX_IMAGE_BYTES,
+        jpeg_quality: int = 95,
+    ) -> None:
+        if type(max_bytes) is not int or max_bytes <= 0:
+            raise LocalSourceMaterializationError("maximum local source bytes must be positive")
+        if type(jpeg_quality) is not int or not 1 <= jpeg_quality <= 100:
+            raise LocalSourceMaterializationError("JPEG quality must be an integer in [1, 100]")
+        try:
+            from .roi import _validate_margin
+
+            validated_margin = _validate_margin(margin)
+        except ROIError as error:
+            raise LocalSourceMaterializationError(str(error)) from None
+        self._raw = LocalSourceMaterializer(scan, max_bytes=max_bytes)
+        self._records = {item.record_id: item for item in scan.records}
+        self._margin = validated_margin
+        self._jpeg_quality = jpeg_quality
+
+    def materialize(self, record_id: str) -> LocalSourceMaterialized:
+        record = self._records.get(record_id)
+        if record is None:
+            raise LocalSourceMaterializationError("local source record is not in scan")
+        if record.roi_bbox is None:
+            raise LocalSourceMaterializationError("local source record is missing XML ROI bbox")
+        raw = self._raw.materialize(record_id)
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("error", Image.DecompressionBombWarning)
+                with Image.open(BytesIO(raw.payload)) as probe:
+                    _validate_dimensions(*probe.size, _IMAGE_VALIDATION_CONFIG)
+                    probe.verify()
+                with Image.open(BytesIO(raw.payload)) as decoded:
+                    decoded.load()
+                    transposed = ImageOps.exif_transpose(decoded)
+                    try:
+                        with transposed.convert("RGB") as rgb:
+                            cropped, applied_bbox = crop_roi_image(
+                                rgb, record.roi_bbox, margin=self._margin
+                            )
+                            try:
+                                buffer = BytesIO()
+                                cropped.save(
+                                    buffer,
+                                    format="JPEG",
+                                    quality=self._jpeg_quality,
+                                    subsampling=0,
+                                    optimize=False,
+                                )
+                                cropped_bytes = buffer.getvalue()
+                            finally:
+                                cropped.close()
+                    finally:
+                        if transposed is not decoded:
+                            transposed.close()
+        except LocalSourceMaterializationError:
+            raise
+        except Exception:
+            raise LocalSourceMaterializationError("failed to crop local source ROI") from None
+        cropped_sha256 = hashlib.sha256(cropped_bytes).hexdigest()
+        return LocalSourceMaterialized(
+            record_id=raw.record_id,
+            relative_path=PurePosixPath(raw.relative_path).with_suffix(".jpg").as_posix(),
+            payload=cropped_bytes,
+            sha256=cropped_sha256,
+            size_bytes=len(cropped_bytes),
+            source_sha256=raw.sha256,
+            roi_bbox=applied_bbox.to_tuple(),
+        )

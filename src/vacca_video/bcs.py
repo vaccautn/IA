@@ -3,6 +3,7 @@
 import asyncio
 from concurrent.futures import TimeoutError as FutureTimeout
 from concurrent.futures import CancelledError as FutureCancelled
+import inspect
 import logging
 from time import monotonic
 
@@ -40,6 +41,17 @@ def candidate_input(root, job_id):
     return summary, image, None
 
 
+def _extract_roi_bbox(raw: object) -> tuple[int, int, int, int] | None:
+    if isinstance(raw, dict):
+        keys = ("x1", "y1", "x2", "y2")
+        if all(type(raw.get(k)) is int for k in keys):
+            return (raw["x1"], raw["y1"], raw["x2"], raw["y2"])
+        return None
+    if isinstance(raw, (list, tuple)) and len(raw) == 4 and all(type(v) is int for v in raw):
+        return (raw[0], raw[1], raw[2], raw[3])
+    return None
+
+
 class VideoBCSCoordinator:
     def __init__(self, loop, evaluate, max_wait=BCS_WAIT_SECONDS):
         self.loop = loop
@@ -47,17 +59,27 @@ class VideoBCSCoordinator:
         self.max_wait = max_wait
         self.tasks = set()
         self.closing = False
+        try:
+            params = inspect.signature(evaluate).parameters
+            self._accepts_roi_bbox = "roi_bbox" in params or any(
+                p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            self._accepts_roi_bbox = False
 
-    async def outcome(self, image):
+    async def outcome(self, image, *, roi_bbox=None):
         task = asyncio.current_task()
         self.tasks.add(task)
         try:
             if self.closing:
                 return dict(status="not_evaluated", reason="shutdown")
             try:
-                result = await self.evaluate(image, internal=True)
+                kwargs = {"internal": True}
+                if roi_bbox is not None and self._accepts_roi_bbox:
+                    kwargs["roi_bbox"] = roi_bbox
+                result = await self.evaluate(image, **kwargs)
             except HTTPException as exc:
-                if exc.status_code == 400:
+                if exc.status_code in {400, 422}:
                     status, reason = "invalid_input", "image_rejected"
                 elif exc.status_code == 503:
                     status = "busy" if exc.detail == "Inference capacity is busy; retry shortly" else "unavailable"
@@ -93,7 +115,13 @@ class VideoBCSCoordinator:
         if image is None:
             outcome = dict(status="invalid_input" if reason == "invalid_candidate" else "not_evaluated", reason=reason)
         else:
-            future = asyncio.run_coroutine_threadsafe(self.outcome(image), self.loop)
+            candidate_raw = summary.get("candidate") if isinstance(summary, dict) else None
+            roi_bbox = _extract_roi_bbox(
+                candidate_raw.get("original_bbox") if isinstance(candidate_raw, dict) else None
+            )
+            future = asyncio.run_coroutine_threadsafe(
+                self.outcome(image, roi_bbox=roi_bbox), self.loop
+            )
             deadline = monotonic() + self.max_wait
             try:
                 while True:
@@ -158,7 +186,13 @@ class VideoBCSCoordinator:
                     except (OSError, ValueError, ImageValidationError):
                         image = None
                 if image is not None:
-                    future = asyncio.run_coroutine_threadsafe(self.outcome(image), self.loop)
+                    raw_candidate = raw.get("candidate") if isinstance(raw, dict) else None
+                    roi_bbox = _extract_roi_bbox(
+                        raw_candidate.get("bbox") if isinstance(raw_candidate, dict) else None
+                    )
+                    future = asyncio.run_coroutine_threadsafe(
+                        self.outcome(image, roi_bbox=roi_bbox), self.loop
+                    )
                     deadline = monotonic() + self.max_wait
                     try:
                         while True:

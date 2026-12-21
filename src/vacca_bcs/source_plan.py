@@ -44,6 +44,7 @@ class SourceRecord:
     capture_group: str
     sha256: str
     member_id: str = ""
+    roi_bbox: tuple[int, int, int, int] | None = None
 
     def __post_init__(self) -> None:
         if type(self.record_id) is not str or not _RECORD_ID_RE.fullmatch(self.record_id):
@@ -95,6 +96,7 @@ def normalize_local_source_scan(scan: LocalSourceScan) -> SourcePlan:
             capture_group=record.capture_group,
             sha256=record.sha256,
             member_id=record.member_id,
+            roi_bbox=record.roi_bbox,
         )
         for record in scan.records
     )

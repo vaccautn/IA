@@ -18,8 +18,23 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from vacca_bcs.category_snapshot import CategorySnapshotError, build_category_snapshot  # noqa: E402
 from vacca_bcs.category_split_plan import CategorySplitPlanError, create_category_split_plan  # noqa: E402
-from vacca_bcs.local_source import LOCAL_BCS_MAPPING, LocalSourceError, LocalSourceMaterializer, scan_local_source  # noqa: E402
+from vacca_bcs.local_source import (  # noqa: E402
+    LOCAL_BCS_MAPPING,
+    LocalSourceError,
+    LocalSourceMaterializer,
+    LocalSourceROIMaterializer,
+    scan_local_source,
+)
 from vacca_bcs.path_safety import SafePathError, safe_path  # noqa: E402
+from vacca_bcs.roi import (  # noqa: E402
+    BBOX_SOURCE_XML_SIDECAR,
+    DEFAULT_ROI_MARGIN,
+    INPUT_MODE_ROI_BBOX,
+    InputPreprocessing,
+    MAX_ROI_MARGIN,
+    MIN_ROI_MARGIN,
+    ROIError,
+)
 from vacca_bcs.source_plan import SourcePlanError, normalize_local_source_scan  # noqa: E402
 
 
@@ -59,11 +74,17 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--output", default=DEFAULT_OUTPUT)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-image-bytes", type=_positive_int, default=DEFAULT_MAX_IMAGE_BYTES)
+    parser.add_argument("--roi-mode", choices=("full_frame", "xml_bbox"), default="full_frame")
+    parser.add_argument("--roi-margin", type=float, default=DEFAULT_ROI_MARGIN)
     return parser
 
 
 def run(args: argparse.Namespace, *, root: Path = ROOT) -> Any:
     data_root = DATA_ROOT if root == ROOT else root / "data"
+    roi_mode = getattr(args, "roi_mode", "full_frame")
+    roi_margin = getattr(args, "roi_margin", DEFAULT_ROI_MARGIN)
+    if roi_mode not in {"full_frame", "xml_bbox"}:
+        raise CategoryBuildCLIError(f"invalid ROI mode: {roi_mode}")
     try:
         output = safe_path(
             args.output,
@@ -80,6 +101,38 @@ def run(args: argparse.Namespace, *, root: Path = ROOT) -> Any:
         )
     except SafePathError as error:
         raise CategoryBuildCLIError(str(error)) from None
+    if roi_mode == "xml_bbox":
+        try:
+            preprocessing = InputPreprocessing(
+                mode=INPUT_MODE_ROI_BBOX,
+                margin=roi_margin,
+                bbox_source=BBOX_SOURCE_XML_SIDECAR,
+            )
+        except ROIError:
+            raise CategoryBuildCLIError(
+                f"ROI margin must be a finite number between {MIN_ROI_MARGIN} and {MAX_ROI_MARGIN}"
+            ) from None
+        scan = scan_local_source(
+            local_root,
+            LOCAL_BCS_MAPPING,
+            approved_roots=(data_root,),
+            parse_roi_xml=True,
+        )
+        if not scan.records or scan.observed_classes != (1, 2, 3, 4, 5):
+            raise CategoryBuildCLIError("local source must contain all five BCS categories")
+        plan = normalize_local_source_scan(scan)
+        split = create_category_split_plan(plan, seed=args.seed)
+        return build_category_snapshot(
+            split,
+            output,
+            LocalSourceROIMaterializer(
+                scan,
+                margin=preprocessing.margin,
+                max_bytes=args.max_image_bytes,
+            ),
+            approved_roots=(data_root,),
+            input_preprocessing=preprocessing,
+        )
     scan = scan_local_source(local_root, LOCAL_BCS_MAPPING, approved_roots=(data_root,))
     if not scan.records or scan.observed_classes != (1, 2, 3, 4, 5):
         raise CategoryBuildCLIError("local source must contain all five BCS categories")
@@ -98,7 +151,7 @@ def _summary(snapshot: Any) -> dict[str, object]:
     reason_counts: dict[str, int] = {}
     for exclusion in manifest["exclusions"]:
         reason_counts[exclusion["reason"]] = reason_counts.get(exclusion["reason"], 0) + 1
-    return {
+    summary: dict[str, object] = {
         "source_schema": manifest["source_schema"],
         "snapshot_schema": manifest["manifest_schema_version"],
         "snapshot_path": str(snapshot.output_root),
@@ -112,6 +165,9 @@ def _summary(snapshot: Any) -> dict[str, object]:
         "isolation": manifest["isolation"],
         "plan_identity": manifest["split_plan"]["identity_digest"],
     }
+    if "input_preprocessing" in manifest:
+        summary["input_preprocessing"] = manifest["input_preprocessing"]
+    return summary
 
 
 def main(argv: Sequence[str] | None = None, *, root: Path = ROOT, stdout: TextIO | None = None, stderr: TextIO | None = None) -> int:
