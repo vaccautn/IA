@@ -265,7 +265,7 @@ motivo de no evaluación. No es el candidato global ni un recorte de trayectoria
 
 | Método/ruta | Contrato |
 | --- | --- |
-| POST /api/v1/analyses?filename=nombre.mp4 | Body binario MP4 o MOV de QuickTime (`.mov`, grabaciones de celular), no multipart; devuelve 202 y trabajo persistido |
+| POST /api/v1/analyses?filename=nombre.mp4 | Body binario MP4, MOV de QuickTime (`.mov`, grabaciones de celular) o WEBM (`.webm`, grabado con `MediaRecorder` en el navegador), no multipart; devuelve 202 y trabajo persistido |
 | GET /api/v1/analyses | Últimos 100 trabajos, más recientes primero |
 | GET /api/v1/analyses/{id} | Trabajo y resumen final si está disponible |
 | DELETE /api/v1/analyses/{id}/artifacts | Limpieza idempotente de los archivos temporales de un trabajo terminal; conserva su registro local |
