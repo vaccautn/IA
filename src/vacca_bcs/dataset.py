@@ -12,6 +12,12 @@ from .constants import CLASS_NAMES, IMAGE_EXTENSIONS
 
 IMAGENET_MEAN = (0.485, 0.456, 0.406)
 IMAGENET_STD = (0.229, 0.224, 0.225)
+AUGMENTATION_PROFILE_BASELINE = "baseline"
+AUGMENTATION_PROFILE_FIELD_CHUTE = "field_chute"
+VALID_AUGMENTATION_PROFILES = frozenset({
+    AUGMENTATION_PROFILE_BASELINE,
+    AUGMENTATION_PROFILE_FIELD_CHUTE,
+})
 
 
 class Letterbox:
@@ -41,22 +47,61 @@ class Letterbox:
         return canvas
 
 
-def build_transforms(imgsz: int, train: bool) -> transforms.Compose:
+def build_transforms(
+    imgsz: int,
+    train: bool,
+    *,
+    augmentation_profile: str = AUGMENTATION_PROFILE_BASELINE,
+) -> transforms.Compose:
     """Build the training or deterministic validation transform pipeline."""
+    if augmentation_profile not in VALID_AUGMENTATION_PROFILES:
+        raise ValueError(f"unsupported augmentation_profile: {augmentation_profile!r}")
     operations: list[object] = [Letterbox(imgsz)]
     if train:
-        operations.extend(
-            [
-                transforms.RandomHorizontalFlip(p=0.5),
-                transforms.ColorJitter(brightness=0.2, contrast=0.2),
-            ]
-        )
+        if augmentation_profile == AUGMENTATION_PROFILE_FIELD_CHUTE:
+            operations.extend(
+                [
+                    transforms.RandomHorizontalFlip(p=0.5),
+                    transforms.RandomAffine(
+                        degrees=10,
+                        translate=(0.05, 0.05),
+                        scale=(0.90, 1.10),
+                        fill=(114, 114, 114),
+                    ),
+                    transforms.ColorJitter(
+                        brightness=0.25,
+                        contrast=0.25,
+                        saturation=0.20,
+                        hue=0.04,
+                    ),
+                    transforms.RandomApply(
+                        [transforms.GaussianBlur(kernel_size=3, sigma=(0.1, 1.5))],
+                        p=0.2,
+                    ),
+                ]
+            )
+        else:
+            operations.extend(
+                [
+                    transforms.RandomHorizontalFlip(p=0.5),
+                    transforms.ColorJitter(brightness=0.2, contrast=0.2),
+                ]
+            )
     operations.extend(
         [
             transforms.ToTensor(),
             transforms.Normalize(IMAGENET_MEAN, IMAGENET_STD),
         ]
     )
+    if train and augmentation_profile == AUGMENTATION_PROFILE_FIELD_CHUTE:
+        operations.append(
+            transforms.RandomErasing(
+                p=0.2,
+                scale=(0.02, 0.12),
+                ratio=(0.3, 3.3),
+                value=0.0,
+            )
+        )
     return transforms.Compose(operations)
 
 
@@ -70,11 +115,14 @@ class BCSFolderDataset(Dataset[tuple[Tensor, int]]):
         train: bool = False,
         imgsz: int = 224,
         transform: transforms.Compose | None = None,
+        augmentation_profile: str = AUGMENTATION_PROFILE_BASELINE,
     ) -> None:
         self.root = Path(root)
         self.classes = list(CLASS_NAMES)
         self.class_to_idx = {name: index for index, name in enumerate(self.classes)}
-        self.transform = transform or build_transforms(imgsz, train)
+        self.transform = transform or build_transforms(
+            imgsz, train, augmentation_profile=augmentation_profile
+        )
         self.samples: list[tuple[Path, int]] = []
 
         if not self.root.is_dir():

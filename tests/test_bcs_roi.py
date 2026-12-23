@@ -402,7 +402,7 @@ def test_checkpoint_v1_v2_validation_and_trainer_lineage() -> None:
         mode=INPUT_MODE_ROI_BBOX, margin=0.10, bbox_source=BBOX_SOURCE_XML_SIDECAR
     )
     ckpt_v2 = _build_v2_checkpoint(prep)
-    validated, validated_prep = _validate_checkpoint(ckpt_v2)
+    validated, validated_prep, _ = _validate_checkpoint(ckpt_v2)
     assert validated["checkpoint_schema_version"] == CHECKPOINT_SCHEMA_VERSION_V2
     assert validated_prep == prep
 

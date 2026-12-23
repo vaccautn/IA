@@ -65,7 +65,12 @@ from vacca_bcs.constants import (  # noqa: E402
     SCORE_STEP,
     SPLITS,
 )
-from vacca_bcs.dataset import BCSFolderDataset  # noqa: E402
+from vacca_bcs.calibration import calibrate_coral_thresholds  # noqa: E402
+from vacca_bcs.dataset import (  # noqa: E402
+    AUGMENTATION_PROFILE_BASELINE,
+    BCSFolderDataset,
+    VALID_AUGMENTATION_PROFILES,
+)
 from vacca_bcs.category_snapshot import (  # noqa: E402
     SNAPSHOT_SCHEMA_VERSION,
     SNAPSHOT_SCHEMA_VERSION_V2,
@@ -79,7 +84,15 @@ from vacca_bcs.checkpoint_io import (  # noqa: E402
     read_checkpoint_set,
 )
 from vacca_bcs.metrics import assert_metrics_match_confusion, derive_category_metrics  # noqa: E402
-from vacca_bcs.model import BCSOrdinalModel, coral_loss, predict  # noqa: E402
+from vacca_bcs.model import (  # noqa: E402
+    BCSOrdinalModel,
+    DEFAULT_DECISION_THRESHOLDS,
+    VALID_CLASS_WEIGHTING_MODES,
+    VALID_LOSS_REDUCTIONS,
+    compute_class_weights,
+    coral_loss,
+    predict,
+)
 from vacca_bcs.path_safety import SafePathError, safe_path  # noqa: E402
 from vacca_bcs.roi import INPUT_MODE_ROI_BBOX, ROIError, validate_input_preprocessing  # noqa: E402
 
@@ -105,8 +118,14 @@ _CONFIG_KEYS = frozenset(
         "optimizer", "patience", "num_workers", "val_num_workers", "val_seed",
         "imgsz", "device", "seed", "warmup_epochs", "lr_schedule",
         "progress_every_batches", "provisional_acceptance_gates",
+        "loss_reduction", "class_weighting", "augmentation_profile",
+        "dropout", "selection_metric", "calibrate_thresholds",
+        "allow_non_deterministic_workers",
         "_config_path",
     }
+)
+_VALID_SELECTION_METRICS = frozenset(
+    {"val_ordinal_mae", "val_macro_f1", "val_gate_composite"}
 )
 _NON_MODEL_CONFIG_KEYS = frozenset(
     {"val_num_workers", "val_seed", "progress_every_batches"}
@@ -210,6 +229,34 @@ def load_config(config_path: Path) -> dict[str, Any]:
     return config
 
 
+def _loss_reduction(config: dict[str, Any]) -> str:
+    return str(config.get("loss_reduction", "sum"))
+
+
+def _class_weighting(config: dict[str, Any]) -> str:
+    return str(config.get("class_weighting", "none"))
+
+
+def _augmentation_profile(config: dict[str, Any]) -> str:
+    return str(config.get("augmentation_profile", AUGMENTATION_PROFILE_BASELINE))
+
+
+def _dropout(config: dict[str, Any]) -> float:
+    return float(config.get("dropout", 0.0))
+
+
+def _selection_metric(config: dict[str, Any]) -> str:
+    return str(config.get("selection_metric", "val_ordinal_mae"))
+
+
+def _calibrate_thresholds(config: dict[str, Any]) -> bool:
+    return bool(config.get("calibrate_thresholds", False))
+
+
+def _allow_non_deterministic_workers(config: dict[str, Any]) -> bool:
+    return bool(config.get("allow_non_deterministic_workers", False))
+
+
 def _validate_training_config(config: dict[str, Any]) -> None:
     """Reject invalid training values before any output directory is touched."""
     config.setdefault("val_num_workers", 2)
@@ -264,7 +311,29 @@ def _validate_training_config(config: dict[str, Any]) -> None:
     if config["val_seed"] > TORCH_SEED_MAX:
         raise ValueError(f"val_seed must be <= {TORCH_SEED_MAX} for Torch")
 
-    if config["num_workers"] != 0:
+    if "allow_non_deterministic_workers" in config and type(config["allow_non_deterministic_workers"]) is not bool:
+        raise ValueError("allow_non_deterministic_workers must be a boolean")
+    if "calibrate_thresholds" in config and type(config["calibrate_thresholds"]) is not bool:
+        raise ValueError("calibrate_thresholds must be a boolean")
+    if "loss_reduction" in config and config["loss_reduction"] not in VALID_LOSS_REDUCTIONS:
+        raise ValueError(f"Unsupported loss_reduction: {config['loss_reduction']!r}")
+    if "class_weighting" in config and config["class_weighting"] not in VALID_CLASS_WEIGHTING_MODES:
+        raise ValueError(f"Unsupported class_weighting: {config['class_weighting']!r}")
+    if "augmentation_profile" in config and config["augmentation_profile"] not in VALID_AUGMENTATION_PROFILES:
+        raise ValueError(
+            f"Unsupported augmentation_profile: {config['augmentation_profile']!r}"
+        )
+    if "selection_metric" in config and config["selection_metric"] not in _VALID_SELECTION_METRICS:
+        raise ValueError(f"Unsupported selection_metric: {config['selection_metric']!r}")
+    if "dropout" in config:
+        raw_dropout = config["dropout"]
+        if isinstance(raw_dropout, bool) or not isinstance(raw_dropout, (int, float)):
+            raise ValueError("dropout must be a finite number in [0.0, 0.8)")
+        dropout_value = float(raw_dropout)
+        if not math.isfinite(dropout_value) or not 0.0 <= dropout_value < 0.8:
+            raise ValueError("dropout must be a finite number in [0.0, 0.8)")
+
+    if not _allow_non_deterministic_workers(config) and config["num_workers"] != 0:
         raise ValueError("num_workers must be 0 for reproducible training")
 
     if warmup_epochs > config["epochs"]:
@@ -1638,6 +1707,8 @@ def _train_epoch(
     epoch: int | None = None,
     total_epochs: int | None = None,
     progress_every_batches: int = DEFAULT_PROGRESS_EVERY_BATCHES,
+    loss_reduction: str = "sum",
+    class_weights: Tensor | None = None,
 ) -> float:
     model.train()
     loss_total = torch.zeros((), dtype=torch.float64, device=device)
@@ -1648,11 +1719,18 @@ def _train_epoch(
         images = images.to(device, non_blocking=True)
         levels = levels.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
-        loss = coral_loss(model(images), levels)
+        loss = coral_loss(
+            model(images),
+            levels,
+            reduction=loss_reduction,
+            class_weights=class_weights,
+        )
         loss.backward()
         optimizer.step()
-        loss_total += loss.detach().to(torch.float64)
-        samples += levels.shape[0]
+        batch_size = int(levels.shape[0])
+        batch_loss = loss.detach().to(torch.float64)
+        loss_total += batch_loss * batch_size if loss_reduction == "mean" else batch_loss
+        samples += batch_size
         if epoch is not None and total_epochs is not None and (
             batch_number % progress_every_batches == 0 or batch_number == total_batches
         ):
@@ -1668,10 +1746,28 @@ def _train_epoch(
 
 
 @torch.inference_mode()
+def _collect_logits(
+    model: BCSOrdinalModel,
+    loader: DataLoader[tuple[Tensor, int]],
+    device: torch.device,
+) -> tuple[Tensor, Tensor]:
+    model.eval()
+    logits_chunks: list[Tensor] = []
+    level_chunks: list[Tensor] = []
+    for images, levels in loader:
+        images = images.to(device, non_blocking=True)
+        logits_chunks.append(model(images).detach().cpu().to(torch.float32))
+        level_chunks.append(levels.detach().cpu().to(torch.long))
+    return torch.cat(logits_chunks, dim=0), torch.cat(level_chunks, dim=0)
+
+
+@torch.inference_mode()
 def _validate(
     model: BCSOrdinalModel,
     loader: DataLoader[tuple[Tensor, int]],
     device: torch.device,
+    *,
+    thresholds: tuple[float, ...] | None = None,
 ) -> dict[str, Any]:
     model.eval()
     confusion = torch.zeros((len(CLASS_NAMES), len(CLASS_NAMES)), dtype=torch.int64, device=device)
@@ -1679,12 +1775,43 @@ def _validate(
     for images, levels in loader:
         images = images.to(device, non_blocking=True)
         levels = levels.to(device, non_blocking=True)
-        pred_idx, _ = predict(model(images))
+        pred_idx, _ = predict(model(images), thresholds=thresholds)
         for true_idx, pred_idx_value in zip(levels.cpu().tolist(), pred_idx.cpu().tolist()):
             confusion[true_idx, pred_idx_value] += 1
 
     matrix = confusion.cpu().tolist()
     return derive_category_metrics(matrix)
+
+
+def _selection_score(metrics: dict[str, Any], metric_name: str) -> float:
+    if metric_name == "val_ordinal_mae":
+        return -float(metrics["ordinal_mae"])
+    if metric_name == "val_macro_f1":
+        return float(metrics["macro_f1"])
+    return (
+        float(metrics["macro_f1"])
+        + 0.5 * float(metrics["balanced_accuracy"])
+        - 0.5 * float(metrics["ordinal_mae"])
+    )
+
+
+def _is_better_validation(
+    candidate: dict[str, Any],
+    best_validation: dict[str, Any],
+    best_mae: float,
+    metric_name: str,
+) -> bool:
+    if metric_name == "val_ordinal_mae":
+        return float(candidate["mae"]) < best_mae
+    if not best_validation:
+        return True
+    candidate_score = _selection_score(candidate, metric_name)
+    best_score = _selection_score(best_validation, metric_name)
+    if candidate_score > best_score + 1e-12:
+        return True
+    if abs(candidate_score - best_score) <= 1e-12:
+        return float(candidate["ordinal_mae"]) < best_mae
+    return False
 
 
 @dataclass
@@ -1715,6 +1842,8 @@ class TrainingContext:
     model: torch.nn.Module | None
     optimizer: torch.optim.Optimizer | None
     epoch_range: range
+    class_weights: Tensor | None = None
+    decision_thresholds: tuple[float, ...] = DEFAULT_DECISION_THRESHOLDS
 
 
 @dataclass(frozen=True)
@@ -1728,6 +1857,7 @@ class TrainingResult:
     selection_identity: str
     best_validation: dict[str, Any]
     last_checkpoint_sha256: str
+    calibration: dict[str, Any] | None = None
 
 
 def _selection_identity(provenance: dict[str, Any], epoch: int, metrics: dict[str, Any]) -> str:
@@ -1840,6 +1970,11 @@ def _initialize_training(
     provenance = _build_provenance(
         config, data_dir=data_dir, output_dir=output_dir, device=device, run_id=run_id
     )
+    if (
+        _calibrate_thresholds(config)
+        and provenance["dataset_manifest"]["schema_version"] != SNAPSHOT_SCHEMA_VERSION_V2
+    ):
+        raise ValueError("calibrate_thresholds requires a v2 ROI snapshot")
     if resume is not None:
         _validate_checkpoint_lineage(checkpoint, path=resume, expected=provenance)
         _validate_provenance(checkpoint, provenance, resume)
@@ -1922,7 +2057,14 @@ def _initialize_training(
 
     weights_dir = output_dir / "weights"
     train_dataset = BCSFolderDataset(
-        data_dir / "train", train=True, imgsz=int(config["imgsz"])
+        data_dir / "train",
+        train=True,
+        imgsz=int(config["imgsz"]),
+        augmentation_profile=_augmentation_profile(config),
+    )
+    class_weights = compute_class_weights(
+        [train_dataset.class_counts[name] for name in CLASS_NAMES],
+        mode=_class_weighting(config),
     )
     val_dataset = BCSFolderDataset(
         data_dir / "val", train=False, imgsz=int(config["imgsz"])
@@ -1957,7 +2099,7 @@ def _initialize_training(
         train_dataset,
         batch_size=int(config["batch_size"]),
         shuffle=True,
-        num_workers=0,
+        num_workers=int(config["num_workers"]),
         pin_memory=device.type == "cuda",
     )
     val_loader = _build_data_loader(
@@ -1974,7 +2116,12 @@ def _initialize_training(
         num_workers=int(config["val_num_workers"]), pin_memory=device.type == "cuda",
         generator=_validation_generator(int(config["val_seed"])),
     )
-    model = BCSOrdinalModel(pretrained=checkpoint is None).to(device)
+    dropout_value = _dropout(config)
+    model = (
+        BCSOrdinalModel(pretrained=checkpoint is None, dropout=dropout_value)
+        if dropout_value > 0.0
+        else BCSOrdinalModel(pretrained=checkpoint is None)
+    ).to(device)
     optimizer_name = str(config["optimizer"]).lower()
     if optimizer_name != "adamw":
         raise ValueError(f"Unsupported optimizer: {config['optimizer']}")
@@ -2029,6 +2176,7 @@ def _initialize_training(
         model=model,
         optimizer=optimizer,
         epoch_range=epoch_range,
+        class_weights=class_weights,
     )
 
 
@@ -2122,6 +2270,7 @@ def _load_selected_best_checkpoint(
     ):
         raise ValueError("Selected best checkpoint does not match the active dataset")
     context.model = loaded.model
+    context.decision_thresholds = loaded.decision_thresholds
     return selected, loaded.checkpoint_sha256
 
 
@@ -2168,6 +2317,8 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
                 epoch=epoch_number,
                 total_epochs=context.total_epochs,
                 progress_every_batches=int(context.config["progress_every_batches"]),
+                loss_reduction=_loss_reduction(context.config),
+                class_weights=context.class_weights,
             )
             print(
                 f"[EPOCH {epoch_number}/{context.total_epochs}] validating: "
@@ -2186,6 +2337,7 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
                 f"[EPOCH {epoch_number}/{context.total_epochs}] complete: "
                 f"loss={train_loss:.8f} exact={metrics['exact_acc']:.8f} "
                 f"within1={metrics['within_one']:.8f} MAE={metrics['ordinal_mae']:.8f} "
+                f"macroF1={metrics['macro_f1']:.8f} "
                 f"elapsed={_format_duration(elapsed)} eta={_format_duration(eta)}",
                 flush=True,
             )
@@ -2197,8 +2349,9 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
                 ),
                 flush=True,
             )
-            if metrics["mae"] < best_mae:
-                best_mae = metrics["mae"]
+            metric_name = _selection_metric(context.config)
+            if _is_better_validation(metrics, best_validation, best_mae, metric_name):
+                best_mae = float(metrics["ordinal_mae"])
                 epochs_without_improvement = 0
                 best_epoch = epoch_number
                 best_validation = _selection_metrics(metrics)
@@ -2284,7 +2437,58 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
         last_path=last_loaded.path,
         best_path=best_path,
     )
-    test_metrics = _validate(context.model, context.test_loader, context.device)
+    calibration_summary: dict[str, Any] | None = None
+    if _calibrate_thresholds(context.config):
+        val_logits, val_levels = _collect_logits(
+            context.model, context.val_loader, context.device
+        )
+        calibration = calibrate_coral_thresholds(
+            val_logits,
+            val_levels,
+            error_ge_2_limit=float(
+                context.config["provisional_acceptance_gates"]["class_error_ge_2_max"]
+            ),
+        )
+        calibrated_payload = {
+            **selected,
+            "decision_thresholds": list(calibration.thresholds),
+        }
+        best_checkpoint_sha256 = _atomic_torch_save(calibrated_payload, best_path)
+        _write_checkpoint_set(
+            context.weights_dir,
+            best_digest=best_checkpoint_sha256,
+            last_digest=last_loaded.sha256,
+            provenance=context.provenance,
+            approved_output_roots=context.approved_output_roots,
+        )
+        _complete_checkpoint_set_commit(
+            context.weights_dir,
+            approved_output_roots=context.approved_output_roots,
+        )
+        selected, best_checkpoint_sha256 = _load_selected_best_checkpoint(context, best_path)
+        calibration_summary = {
+            "improved": calibration.improved,
+            "decision_thresholds": list(calibration.thresholds),
+            "uncalibrated_objective": calibration.uncalibrated_objective,
+            "calibrated_objective": calibration.calibrated_objective,
+            "calibrated_validation": _selection_metrics(calibration.calibrated_metrics),
+        }
+        print(
+            f"[CALIBRATE] improved={calibration.improved} "
+            f"thresholds={list(calibration.thresholds)} "
+            f"obj={calibration.uncalibrated_objective:.4f}->{calibration.calibrated_objective:.4f}",
+            flush=True,
+        )
+    test_metrics = (
+        _validate(
+            context.model,
+            context.test_loader,
+            context.device,
+            thresholds=context.decision_thresholds,
+        )
+        if _calibrate_thresholds(context.config)
+        else _validate(context.model, context.test_loader, context.device)
+    )
     test_metrics = {
         **test_metrics,
         "evaluated_checkpoint": str(best_path),
@@ -2296,6 +2500,8 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
         "best_epoch": best_epoch,
         "selection_identity": selection_identity,
     }
+    if calibration_summary is not None:
+        test_metrics["decision_thresholds"] = calibration_summary["decision_thresholds"]
     return TrainingResult(
         final_metrics=final_metrics,
         test_metrics=test_metrics,
@@ -2306,6 +2512,7 @@ def _execute_training(context: TrainingContext) -> TrainingResult:
         selection_identity=selection_identity,
         best_validation=best_validation,
         last_checkpoint_sha256=last_loaded.sha256,
+        calibration=calibration_summary,
     )
 
 
@@ -2313,7 +2520,7 @@ def _finalize_training(context: TrainingContext, result: TrainingResult) -> dict
     run_info = _build_run_info(context.run_info_context)
     best_path = context.weights_dir / "best.pt"
     last_path = context.weights_dir / "last.pt"
-    run_info["best_checkpoint"] = {
+    best_record: dict[str, Any] = {
         "path": str(best_path),
         "sha256": result.test_metrics["checkpoint_sha256"],
         "run_id": result.test_metrics["run_id"],
@@ -2321,6 +2528,9 @@ def _finalize_training(context: TrainingContext, result: TrainingResult) -> dict
         "selection_identity": result.selection_identity,
         "validation": result.best_validation,
     }
+    if result.calibration is not None:
+        best_record["calibration"] = result.calibration
+    run_info["best_checkpoint"] = best_record
     run_info["last_checkpoint"] = {
         "path": str(last_path),
         "sha256": result.last_checkpoint_sha256,

@@ -37,7 +37,12 @@ from .constants import (
 )
 from .dataset import build_transforms
 from .local_source import LOCAL_BCS_MAPPING, LOCAL_SOURCE_SCHEMA
-from .model import BCSOrdinalModel
+from .model import (
+    BCSOrdinalModel,
+    DEFAULT_DECISION_THRESHOLDS,
+    predict,
+    validate_decision_thresholds,
+)
 from .path_safety import SafePathError
 from .roi import (
     FULL_FRAME_PREPROCESSING,
@@ -53,6 +58,7 @@ CHECKPOINT_ROOT = REPO_ROOT / "outputs"
 _REQUIRED_FIELDS = frozenset({"checkpoint_schema_version", "domain_id", "source_schema", "classes", "class_mapping", "score_min", "score_max", "score_base", "score_step", "num_classes", "num_thresholds", "snapshot_schema", "snapshot_identity", "dataset_manifest_digest", "run_id", "config_sha256", "observed_classes", "missing_classes", "source_identity_scheme", "source_mapping", "config", "provenance", "model_state_dict"})
 _REQUIRED_FIELDS_V2 = _REQUIRED_FIELDS | {"input_preprocessing"}
 _OPTIONAL_FIELDS = frozenset({"epoch", "val_ordinal_mae", "best_epoch", "best_validation", "selection_identity", "best_results_row"})
+_OPTIONAL_FIELDS_V2 = _OPTIONAL_FIELDS | {"decision_thresholds"}
 _IMAGE_CONFIG = ImageValidationConfig()
 
 
@@ -104,6 +110,7 @@ class LoadedBCSModel:
     checkpoint_sha256: str | None = None
     checkpoint: dict[str, Any] | None = None
     input_preprocessing: InputPreprocessing = FULL_FRAME_PREPROCESSING
+    decision_thresholds: tuple[float, ...] = DEFAULT_DECISION_THRESHOLDS
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +133,10 @@ class BCSInferenceService:
     def input_preprocessing(self) -> InputPreprocessing:
         return self._loaded.input_preprocessing
 
+    @property
+    def decision_thresholds(self) -> tuple[float, ...]:
+        return self._loaded.decision_thresholds
+
     def infer(
         self,
         image_bytes: bytes | bytearray | memoryview,
@@ -142,7 +153,8 @@ class BCSInferenceService:
         if not isinstance(logits, torch.Tensor) or tuple(logits.shape) != (1, NUM_THRESHOLDS) or not bool(torch.isfinite(logits).all()):
             raise BCSInferenceExecutionError("BCS model returned invalid logits")
         try:
-            category = int((torch.sigmoid(logits) > 0.5).sum().item()) + 1
+            class_idx, _ = predict(logits, thresholds=self._loaded.decision_thresholds)
+            category = int(class_idx.item()) + 1
         except Exception:
             raise BCSInferenceExecutionError("BCS model returned an invalid category") from None
         if category not in BCS_CLASS_SCORES:
@@ -215,21 +227,25 @@ def _valid_digest(value: object, length: int) -> bool:
     return type(value) is str and len(value) == length and value == value.lower() and all(character in "0123456789abcdef" for character in value)
 
 
-def _validate_checkpoint(checkpoint: object) -> tuple[dict[str, Any], InputPreprocessing]:
+def _validate_checkpoint(
+    checkpoint: object,
+) -> tuple[dict[str, Any], InputPreprocessing, tuple[float, ...]]:
     if not isinstance(checkpoint, dict):
         raise BCSCheckpointLoadError("BCS checkpoint schema is invalid")
     schema_version = checkpoint.get("checkpoint_schema_version")
     if schema_version == CHECKPOINT_SCHEMA_VERSION:
         required_fields = _REQUIRED_FIELDS
+        optional_fields = _OPTIONAL_FIELDS
         expected_snapshot_schema = SNAPSHOT_SCHEMA_VERSION
         is_v2 = False
     elif schema_version == CHECKPOINT_SCHEMA_VERSION_V2:
         required_fields = _REQUIRED_FIELDS_V2
+        optional_fields = _OPTIONAL_FIELDS_V2
         expected_snapshot_schema = SNAPSHOT_SCHEMA_VERSION_V2
         is_v2 = True
     else:
         raise BCSCheckpointLoadError("BCS checkpoint lineage is unsupported")
-    if not required_fields.issubset(checkpoint) or set(checkpoint).difference(required_fields | _OPTIONAL_FIELDS):
+    if not required_fields.issubset(checkpoint) or set(checkpoint).difference(required_fields | optional_fields):
         raise BCSCheckpointLoadError("BCS checkpoint schema is invalid")
     if checkpoint["domain_id"] != BCS_DOMAIN_ID or checkpoint["snapshot_schema"] != expected_snapshot_schema:
         raise BCSCheckpointLoadError("BCS checkpoint lineage is unsupported")
@@ -242,8 +258,16 @@ def _validate_checkpoint(checkpoint: object) -> tuple[dict[str, Any], InputPrepr
             raise BCSCheckpointLoadError("BCS checkpoint input preprocessing is invalid") from None
         if preprocessing.mode != INPUT_MODE_ROI_BBOX:
             raise BCSCheckpointLoadError("BCS checkpoint v2 requires roi_bbox preprocessing")
+        if "decision_thresholds" in checkpoint:
+            try:
+                decision_thresholds = validate_decision_thresholds(checkpoint["decision_thresholds"])
+            except ValueError:
+                raise BCSCheckpointLoadError("BCS checkpoint decision thresholds are invalid") from None
+        else:
+            decision_thresholds = DEFAULT_DECISION_THRESHOLDS
     else:
         preprocessing = FULL_FRAME_PREPROCESSING
+        decision_thresholds = DEFAULT_DECISION_THRESHOLDS
     if checkpoint["classes"] != list(CLASS_NAMES) or checkpoint["class_mapping"] != {name: index for index, name in enumerate(CLASS_NAMES)}:
         raise BCSCheckpointLoadError("BCS checkpoint classes are invalid")
     if any(type(checkpoint[field]) is not int or checkpoint[field] != expected for field, expected in (("score_min", SCORE_MIN), ("score_max", SCORE_MAX), ("score_base", SCORE_BASE), ("score_step", SCORE_STEP), ("num_classes", NUM_CLASSES), ("num_thresholds", NUM_THRESHOLDS))):
@@ -271,7 +295,7 @@ def _validate_checkpoint(checkpoint: object) -> tuple[dict[str, Any], InputPrepr
     state = checkpoint["model_state_dict"]
     if not isinstance(state, Mapping) or not state or any(type(key) is not str or not isinstance(value, torch.Tensor) for key, value in state.items()):
         raise BCSCheckpointLoadError("BCS checkpoint model state is invalid")
-    return checkpoint, preprocessing
+    return checkpoint, preprocessing, decision_thresholds
 
 
 def load_bcs_model(
@@ -308,7 +332,7 @@ def load_bcs_model(
 
 def _build_loaded_bcs_model(loaded: CheckpointBytes, device: torch.device) -> LoadedBCSModel:
     try:
-        checkpoint, preprocessing = _validate_checkpoint(loaded.payload)
+        checkpoint, preprocessing, decision_thresholds = _validate_checkpoint(loaded.payload)
         model = BCSOrdinalModel(pretrained=False)
         model.load_state_dict(checkpoint["model_state_dict"], strict=True)
         model.to(device).eval()
@@ -337,4 +361,5 @@ def _build_loaded_bcs_model(loaded: CheckpointBytes, device: torch.device) -> Lo
         loaded.sha256,
         checkpoint,
         input_preprocessing=preprocessing,
+        decision_thresholds=decision_thresholds,
     )

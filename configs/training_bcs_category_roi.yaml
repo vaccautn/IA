@@ -16,6 +16,13 @@ progress_every_batches: 50
 imgsz: 224
 device: auto
 seed: 42
+loss_reduction: mean
+class_weighting: sqrt_inverse
+augmentation_profile: field_chute
+dropout: 0.2
+selection_metric: val_macro_f1
+calibrate_thresholds: true
+allow_non_deterministic_workers: false
 # Provisional engineering acceptance gates only; not clinical validation.
 provisional_acceptance_gates:
   macro_f1_min: 0.75
