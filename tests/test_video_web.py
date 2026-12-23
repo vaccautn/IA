@@ -126,6 +126,17 @@ def test_upload_is_persistent_and_path_is_generated(client):
     assert client.get("/api/v1/analyses").json()[0]["id"] == job["id"]
 
 
+def test_upload_accepts_webm(client):
+    response = client.post(
+        "/api/v1/analyses",
+        params={"filename": "vacas.webm"},
+        content=b"\x1a\x45\xdf\xa3" + b"0" * 20,
+    )
+    assert response.status_code == 202
+    job = response.json()
+    assert (client.app.state.store.directory / job["id"] / "input.mp4").is_file()
+
+
 def test_idempotency_key_replays_same_upload_and_rejects_different_bytes(client):
     first = submit_idempotent(client)
     replay = submit_idempotent(client)

@@ -55,6 +55,9 @@ from .passage_bcs import digest, passage_entries, read_passage_bcs
 SUMMARY_UNAVAILABLE_DETAIL = (
     "No se pudo leer el resumen guardado; las detecciones y el historial siguen disponibles."
 )
+# MP4/MOV comparten el box ISO con "ftyp"; WebM es Matroska/EBML, con su
+# propia cabecera fija al inicio del archivo (no es un box con nombre).
+_CABECERA_EBML = b"\x1a\x45\xdf\xa3"
 _JOB_RESPONSE_LIST_ADAPTER = TypeAdapter(list[JobResponse])
 
 
@@ -93,7 +96,7 @@ def _input_digest(path, *, expected_size: int | None) -> str:
     size = 0
     with path.open("rb") as stream:
         header = stream.read(32)
-        if len(header) < 12 or b"ftyp" not in header:
+        if len(header) < 12 or not (b"ftyp" in header or bytes(header[:4]) == _CABECERA_EBML):
             raise HTTPException(409, "No se puede reintentar un archivo de video inválido.")
         digest.update(header)
         size += len(header)
@@ -429,8 +432,9 @@ def create_router():
             "requestBody": {
                 "required": True,
                 # QuickTime (.mov, phone recordings) shares the MP4 ISO box layout.
+                # WebM (browser MediaRecorder output) is Matroska/EBML instead.
                 "content": {media: {"schema": {"type": "string", "format": "binary"}}
-                            for media in ("video/mp4", "video/quicktime")},
+                            for media in ("video/mp4", "video/quicktime", "video/webm")},
             },
         },
     )
@@ -440,8 +444,8 @@ def create_router():
         store: Store = Depends(video_admission_store),
     ):
         idempotency_key = _validated_idempotency_key(idempotency_key)
-        if not filename.lower().endswith((".mp4", ".mov")):
-            raise HTTPException(415, "Elegí un video MP4 o MOV.")
+        if not filename.lower().endswith((".mp4", ".mov", ".webm")):
+            raise HTTPException(415, "Elegí un video MP4, MOV o WEBM.")
         known = (
             store.get_by_idempotency_key(idempotency_key)
             if idempotency_key is not None
@@ -483,8 +487,8 @@ def create_router():
             finally:
                 if stream_context is not None:
                     stream_context.close()
-            if size < 12 or b"ftyp" not in header:
-                raise HTTPException(415, "El archivo no tiene una cabecera MP4 válida.")
+            if size < 12 or not (b"ftyp" in header or bytes(header[:4]) == _CABECERA_EBML):
+                raise HTTPException(415, "El archivo no tiene una cabecera de video válida.")
             digest = source_digest.hexdigest()
             if known is not None:
                 if known.get("source_sha256") != digest:

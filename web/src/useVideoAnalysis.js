@@ -103,8 +103,8 @@ export function useVideoAnalysis() {
   function chooseFile(candidate) {
     setError("");
     if (!candidate) return;
-    if (!/\.(mp4|mov)$/i.test(candidate.name) || candidate.size > MAX_UPLOAD_BYTES) {
-      setError("Eleg\xED un MP4 o MOV de hasta 50 MB.");
+    if (!/\.(mp4|mov|webm)$/i.test(candidate.name) || candidate.size > MAX_UPLOAD_BYTES) {
+      setError("Eleg\xED un MP4, MOV o WEBM de hasta 50 MB.");
       return;
     }
     setFile(candidate);

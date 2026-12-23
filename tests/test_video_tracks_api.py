@@ -113,7 +113,7 @@ def test_quicktime_mov_uploads_are_accepted_like_mp4(client):
     rejected = client.post("/api/v1/analyses", params={"filename": "clip.avi"},
                            content=b"\x00\x00\x00\x14ftypqt  \x00\x00\x00\x00qt  ")
     assert rejected.status_code == 415
-    assert rejected.json()["detail"] == "Elegí un video MP4 o MOV."
+    assert rejected.json()["detail"] == "Elegí un video MP4, MOV o WEBM."
 
 
 def test_accepted_silhouette_is_exposed_without_disk_paths(client):

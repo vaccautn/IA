@@ -13,7 +13,7 @@ export function Upload({ busy, file, input, chooseFile, upload }) {
       event.preventDefault();
       if (!busy) chooseFile(event.dataTransfer.files[0]);
     }}>
-      <Icon type="upload" size={32} /><strong>{file ? file.name : "Eleg\xED o arrastr\xE1 un video"}</strong><span>MP4 o MOV · hasta 50 MB</span><input ref={input} type="file" accept="video/mp4,video/quicktime,.mp4,.mov" disabled={busy} onChange={(event) => chooseFile(event.target.files[0])} />
+      <Icon type="upload" size={32} /><strong>{file ? file.name : "Eleg\xED o arrastr\xE1 un video"}</strong><span>MP4, MOV o WEBM · hasta 50 MB</span><input ref={input} type="file" accept="video/mp4,video/quicktime,video/webm,.mp4,.mov,.webm" disabled={busy} onChange={(event) => chooseFile(event.target.files[0])} />
     </label><div className="settings"><span>Frecuencia de análisis<strong>{SAMPLE_FPS} frames / segundo</strong></span><span>Máximo por análisis<strong>{MAX_FRAMES} frames</strong></span></div>
     <button className="primary" disabled={!file || busy} onClick={upload}><Icon type="upload" size={18} />{busy ? "Cargando video\u2026" : "Procesar video"}</button>
     <p className="hint">Se analizan hasta unos 60 segundos. El procesamiento continúa aunque cierres esta pestaña, mientras el servicio esté encendido.</p>
