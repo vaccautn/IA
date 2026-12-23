@@ -232,3 +232,40 @@ revisión del instalador. Debe validarse junto al paquete anterior, ejecutar un 
 la nueva selección y cambiar después la revisión de código que la selecciona. El paquete
 anterior permanece como rollback; el instalador de esta revisión no ofrece un override de
 identidad por CLI.
+
+## Flujo ROI v2 (`xml_bbox`, balanceo y calibración de umbrales)
+
+El pipeline ROI v2 recorta la región anatómica de la grupa usando los archivos `.xml`
+emparejados con `data/bcs/dataset` y añade mejoras configurables de entrenamiento y
+calibración. El flujo v1 (`bcs-category-snapshot-v1` y `bcs-category-coral-checkpoint-v1`)
+permanece intacto y compatible.
+
+### Camino rápido ROI v2
+
+Desde `IA`, en una máquina con GPU NVIDIA (CUDA) para entrenamiento completo:
+
+```powershell
+# 1. Materializar la instantánea recortada (omitir si data/bcs-category-roi-v1 ya existe)
+.venv\Scripts\python.exe scripts\build_bcs_category.py --local-root data/bcs/dataset --output data/bcs-category-roi-v1 --roi-mode xml_bbox --roi-margin 0.10
+
+# 2. Entrenar con balanceo, aumentación de manga, dropout, selección por Macro-F1 y calibración
+.venv\Scripts\python.exe scripts\train_bcs_ordinal.py --config configs/training_bcs_category_roi.yaml --device cuda:0
+```
+
+### Decisiones del contrato v2
+
+| Tema | Configuración o regla | Propósito |
+| --- | --- | --- |
+| Instantánea | `bcs-category-snapshot-v2` con `input_preprocessing` | Registra `mode: "roi_bbox"`, `margin: 0.10` y `bbox_source: "xml_sidecar"` |
+| Parseo XML (`src/vacca_bcs/roi.py`) | Clamp a `[0, width] × [0, height]`, fusión de duplicados con `IoU ≥ 0.80`, rechazo de `DOCTYPE`/`ENTITY` | Resuelve cajas ligeramente fuera de borde y cuarentena `ambiguous_multiple_roi` sin fallar ni adivinar |
+| Integridad y splits | `source_sha256` (imagen cruda) separado de `sha256` (JPEG recortado) | Conserva el aislamiento por grupo y digest crudo entre `train`/`val`/`test` |
+| Pérdida | `loss_reduction: mean`, `class_weighting: sqrt_inverse` | Desacopla la tasa efectiva del `batch_size` y compensa extremos 1 y 5 |
+| Regularización y datos | `dropout: 0.2`, `augmentation_profile: field_chute` | Mantiene compatibilidad `strict=True` de `state_dict` y simula condiciones de manga |
+| Selección | `selection_metric: val_macro_f1` | Evita favorecer únicamente predicciones centrales; soporta también `val_ordinal_mae` y `val_gate_composite` |
+| Calibración | `calibrate_thresholds: true` (sólo snapshot v2) | Ajusta los 4 umbrales CORAL sobre validación (`calibrate_coral_thresholds`) antes de la prueba única |
+| Workers de train | `allow_non_deterministic_workers: false` (`num_workers: 0`) | Exige autorización explícita para habilitar `num_workers > 0` en corridas exploratorias |
+
+Tanto `input_preprocessing` como `decision_thresholds` se persisten en
+`bcs-category-coral-checkpoint-v2`, se actualizan de forma atómica en `checkpoint_set.json`
+y se recargan antes de la evaluación única sobre `TEST`. La reanudación rechaza mezclar
+artefactos v1 y v2.

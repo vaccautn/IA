@@ -116,10 +116,12 @@ modificar bytes; una instalación inválida se pone en cuarentena antes de resta
 El override externo es únicamente una ruta de compatibilidad y permanece clasificado como
 `external_unclassified`; no convierte el candidato en aprobado.
 
-El punto de control debe tener el esquema `bcs-category-coral-checkpoint-v1`, dominio
-`bcs-category-1-5-v1`, escala/clases `1..5` y trazabilidad compatible con
-`bcs-category-snapshot-v1`, incluyendo la identidad de la instantánea, el hash del
-manifiesto y `run_id`. Los puntos de control viejos o de otra escala se rechazan.
+El punto de control debe tener el esquema `bcs-category-coral-checkpoint-v1` (imagen
+completa, compatible con `bcs-category-snapshot-v1`) o `bcs-category-coral-checkpoint-v2`
+(recorte ROI `roi_bbox`, compatible con `bcs-category-snapshot-v2`, con `input_preprocessing`
+y `decision_thresholds` opcional), dominio `bcs-category-1-5-v1` y escala/clases `1..5`,
+incluyendo la identidad de la instantánea, el hash del manifiesto y `run_id`. Los puntos de
+control viejos o de otra escala se rechazan.
 La configuración requiere además `VACCA_BCS_CHECKPOINT_SHA256`, que debe ser el
 SHA-256 hexadecimal exacto de 64 caracteres del archivo `best.pt` validado; no se
 aceptan únicamente los metadatos declarados por el punto de control.
@@ -138,7 +140,7 @@ $env:VACCA_BCS_CHECKPOINT_SHA256 = "<EXACT_SHA256_FROM_OVERNIGHT_VALIDATION>"
 |---|---|---|---|
 | `GET` | `/health` | Ninguna | `HealthResponse`, HTTP 200 si el detector YOLO puede cargarse. |
 | `POST` | `/detect` | Multipart con campo `file` | `DetectResponse`, o HTTP 400/413/500/503. |
-| `POST` | `/bcs` | Multipart con campo `file` | `BCSResponse` en HTTP 200, o error HTTP sanitizado, incluido `503` por capacidad ocupada o BCS no disponible. |
+| `POST` | `/bcs` | Multipart con campo `file` | `BCSResponse` en HTTP 200, o error HTTP sanitizado (`400`/`413`/`422` sin bovino en modo ROI/`500`/`503`). |
 | `GET` | `/ready/bcs` | Ninguna | `BCSReadinessResponse`: 200 sólo en estado `ready`, 503 en otro estado. |
 | `GET` | `/metrics` | Ninguna | Contadores y latencias path-free por capacidad para operación del prototipo. |
 | `GET` | `/ui` | Ninguna | UI HTML de prototipo; 404 si falta el archivo. |
@@ -151,7 +153,8 @@ trabajo; su detalle está en la [guía de video web](video-web.md).
 
 FastAPI agrega `/docs`, `/redoc` y `/openapi.json`. El OpenAPI declara los cuerpos
 exitosos y los errores `400`, `413`, `500` y `503` de `/detect`, además de `400`, `413`,
-`500` y `503` de `/bcs`; las solicitudes sin `file` conservan la validación `422` de FastAPI.
+`422` (sin bovino detectado en modo ROI), `500` y `503` de `/bcs`; las solicitudes sin
+`file` conservan la validación `422` de FastAPI.
 Los errores de operación usan el cuerpo estándar `{"detail":"..."}`.
 
 ## UI de prototipo (`GET /ui`)
@@ -178,8 +181,14 @@ $env:VACCA_BCS_DISABLED = "1"
 Abra luego `http://127.0.0.1:8001/ui`. El entorno de ejecución falso se usa sólo en las pruebas
 deterministas; no sustituye la validación del candidato documentado en el [reporte de la ejecución](../reports/bcs-category-baseline-2026-09-04.md).
 
-`/health` y `/detect` no consultan el entorno de ejecución BCS. `/bcs` no ejecuta YOLO ni
-recorta la imagen: recibe la imagen completa y usa el servicio ordinal.
+`/health` y `/detect` no consultan el entorno de ejecución BCS. Con checkpoints **v1**
+(incluido el paquete privado `bcs-category-coral-2026-09-04`), `/bcs` no ejecuta YOLO ni
+recorta la imagen: evalúa la imagen completa con umbrales fijos `0.5` (`cow_detected: null`).
+Con checkpoints **v2** (`roi_bbox`), `/bcs` alinea la orientación EXIF, detecta el bovino
+de mayor confianza con YOLO (protegido por lock de hilo), recorta con el margen registrado
+en el checkpoint y aplica `decision_thresholds` si están presentes (`cow_detected: true`);
+en video (`vacca_video`), las llamadas internas reutilizan el `bbox` persistido por el
+tracking sin re-ejecutar YOLO y mantienen `input_sha256` ligado a `best-original.jpg`.
 
 ## `GET /health`
 
@@ -262,6 +271,7 @@ Errores de operación, todos con cuerpo estándar `{"detail": "..."}`:
 | 400 | `Decoded image format must be JPEG or PNG` | El decodificador abre los bytes, pero el formato real no es JPEG ni PNG; ocurre antes del runtime BCS. |
 | 400 | `BCS image input is invalid` | Validación semántica del runtime BCS después de que los bytes pasan la validación común de carga. |
 | 413 | `Image file exceeds the maximum size of 10485760 bytes` | Archivo de más de 10 MiB. |
+| 422 | `No bovine detected for ROI BCS inference` | Modelo v2 (`roi_bbox`) sin detección de clase `cow` en la imagen alineada por EXIF. |
 | 500 | `BCS inference failed` | El modelo no pudo producir inferencia. |
 | 503 | `Inference capacity is busy; retry shortly` | La compuerta BCS está ocupada; no se invoca el runtime ni el modelo BCS. |
 | 503 | `BCS capability is unavailable` | La instalación está alterada, no se pudo cargar o el dispositivo no está disponible. |

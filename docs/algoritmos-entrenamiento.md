@@ -87,14 +87,31 @@ monótonos. No hay una rama de clasificación softmax ni de regresión continua.
 El entrenador rechaza cualquier optimizador distinto de AdamW. El ciclo de una época
 está en `_train_epoch`; la pérdida está en `src/vacca_bcs/model.py`.
 
+### Extensiones configurables (pipeline ROI v2)
+
+El pipeline ROI v2 (`configs/training_bcs_category_roi.yaml`) conserva ResNet18 + CORAL y
+habilita mejoras opt-in manteniendo compatibilidad total con corridas y checkpoints v1:
+
+| Componente | Archivo | Opción / comportamiento |
+| --- | --- | --- |
+| Entrada ROI | `src/vacca_bcs/roi.py` | Recorte por caja XML (`--roi-mode xml_bbox --roi-margin 0.10`) en `bcs-category-snapshot-v2`, con paridad de recorte por YOLO (o `bbox` persistido en tracking de video) en inferencia |
+| Función de pérdida | `src/vacca_bcs/model.py` | `loss_reduction` (`sum` \| `mean`) y `class_weighting` (`none` \| `inverse_freq` \| `sqrt_inverse`) en `coral_loss` y `compute_class_weights` |
+| Regularización y aumentación | `src/vacca_bcs/dataset.py` | `dropout` opcional antes de `CORALHead` (sin alterar claves del `state_dict`) y perfil `field_chute` (`RandomHorizontalFlip`, `RandomAffine`, `ColorJitter` ampliado, `GaussianBlur`, `RandomErasing`) |
+| Selección y calibración | `src/vacca_bcs/calibration.py` | `selection_metric` (`val_ordinal_mae` \| `val_macro_f1` \| `val_gate_composite`) y calibración determinista por ascenso por coordenadas de los 4 umbrales sobre validación (`calibrate_coral_thresholds`) |
+
+Los checkpoints generados desde instantáneas v2 usan el esquema
+`bcs-category-coral-checkpoint-v2`, que fija `input_preprocessing` y, si se calibró,
+`decision_thresholds` para replicar en inferencia la misma geometría y decisión de clase.
+
 ## Evidencia
 
 | Afirmación | Fuente |
 |---|---|
 | YOLO: `optimizer: auto`, coseno, AMP, pérdidas box/cls/L1 | `outputs/training/combined-v2-finetune/args.yaml` y `results.csv` |
 | YOLO: LR ~0.002, no 0.01 | `outputs/training/combined-v2-finetune/results.csv` |
-| BCS: AdamW + coseno + CORAL | `configs/training_bcs_category.yaml`, `reports/bcs-category-baseline-2026-09-04.md` |
+| BCS v1: AdamW + coseno + CORAL | `configs/training_bcs_category.yaml`, `reports/bcs-category-baseline-2026-09-04.md` |
 | BCS: pérdida y cabeza ordinal | `src/vacca_bcs/model.py` |
+| BCS v2: ROI, aumentación `field_chute`, balanceo y calibración | `configs/training_bcs_category_roi.yaml`, `src/vacca_bcs/roi.py`, `src/vacca_bcs/calibration.py` |
 
 ## Siguiente paso
 

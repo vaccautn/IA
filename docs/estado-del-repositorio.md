@@ -10,6 +10,7 @@
 | División | Implementada | Grupos de captura, unión de hashes y entrenamiento/validación/prueba 80/10/10 |
 | Entrenador | CORAL de referencia | Cobertura completa; validación para selección y prueba terminal única |
 | Servicio | Paquete experimental autorizado para prototipo interno privado; selección después de descarga e instalación | `models/private/bcs-category-coral-2026-09-04/`; pesos privados ignorados por Git; no aprobado para producción |
+| Pipeline ROI v2 | Implementado en código; sin candidato v2 entrenado ni aprobado | `bcs-category-snapshot-v2`, `bcs-category-coral-checkpoint-v2`, `src/vacca_bcs/roi.py`, `src/vacca_bcs/calibration.py`, `configs/training_bcs_category_roi.yaml` |
 | Componente de servidor BCS | Retirado | No hay modo, credenciales, cliente ni DTOs del componente de servidor activos |
 
 ## Verificación de calidad

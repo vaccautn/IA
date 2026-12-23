@@ -689,6 +689,33 @@ las cinco categorías. Los grupos de captura y los hashes nunca cruzan particion
 la trazabilidad no admitida u obsoleta se rechaza. El modo de fuente del componente de servidor retirado
 no está disponible.
 
+### Pipeline ROI v2 (entrenamiento mejorado y paridad YOLO)
+
+Además del flujo v1 sobre imagen completa, el repositorio incluye el pipeline v2 basado en
+recortes ROI desde las anotaciones `.xml` emparejadas (`bcs-category-snapshot-v2` y
+`bcs-category-coral-checkpoint-v2`), pérdida ponderada con reducción `mean`, aumentación
+`field_chute`, `dropout` opcional, selección por `val_macro_f1` y calibración de los 4
+umbrales CORAL sobre validación:
+
+```powershell
+# 1. Materializar la instantánea recortada (margen 0.10)
+.venv\Scripts\python.exe scripts\build_bcs_category.py --local-root data/bcs/dataset --output data/bcs-category-roi-v1 --roi-mode xml_bbox --roi-margin 0.10
+
+# 2. Entrenar sobre GPU NVIDIA (CUDA) con la configuración ROI v2
+.venv\Scripts\python.exe scripts\train_bcs_ordinal.py --config configs/training_bcs_category_roi.yaml --device cuda:0
+```
+
+- **Checkpoints v1** (incluido el paquete privado `bcs-category-coral-2026-09-04`): `/bcs`
+  evalúa la imagen completa sin ejecutar YOLO (`cow_detected: null`).
+- **Checkpoints v2 (`roi_bbox`)**: `/bcs` alinea orientación EXIF, detecta el bovino de
+  mayor confianza con YOLO, recorta con el margen del checkpoint y aplica
+  `decision_thresholds` si están presentes (`cow_detected: true`; HTTP `422` si no se
+  detecta ningún bovino). En video, se reutiliza el `bbox` ya persistido por tracking sin
+  re-ejecutar YOLO.
+
+Los detalles operativos están en la [guía operativa BCS](docs/bcs-training-runbook.md#flujo-roi-v2-xml_bbox-balanceo-y-calibración-de-umbrales)
+y en [algoritmos de entrenamiento](docs/algoritmos-entrenamiento.md#extensiones-configurables-pipeline-roi-v2).
+
 ### Servicio de BCS
 
 El paquete local preparado `bcs-category-coral-2026-09-04` es la selección predeterminada **sólo cuando
@@ -822,7 +849,9 @@ IA/
 │   ├── constants.py         ← Dominio de categorías y constantes compartidas
 │   ├── dataset.py           ← Conjunto de datos en carpetas por categoría
 │   ├── category_snapshot.py ← Materialización y validación de la instantánea
-│   ├── model.py             ← Modelo ordinal ResNet18 + CORAL
+│   ├── model.py             ← Modelo ordinal ResNet18 + CORAL (pérdida ponderada y dropout opcional)
+│   ├── roi.py               ← Geometría ROI compartida, contrato de preprocesamiento y parseo XML VOC
+│   ├── calibration.py       ← Calibración determinista de umbrales CORAL sobre validación
 │   ├── source_plan.py       ← Normalización de la fuente local
 │   ├── category_split_plan.py ← División determinista por grupos
 │   ├── serving.py           ← Cargador externo validado e inferencia sobre la imagen completa
@@ -847,7 +876,7 @@ IA/
 │   ├── track_video.py       ← Exportación CLI de trayectorias temporales
 │   └── export_passage_bcs_labels.py ← Paquete offline de revisión, sin etiquetas asignadas
 ├── web/                     ← UI React de la aplicación local de video
-├── configs/                 ← Archivos YAML de entrenamiento
+├── configs/                 ← Archivos YAML de entrenamiento (`training_bcs_category_roi.yaml` para ROI v2)
 ├── data/                    ← (ignorado por Git)
 │   ├── bcs/dataset/         ← Carpetas locales de la fuente fraccional
 │   ├── bcs-category-v1/     ← Raíz de la instantánea canónica de categorías
